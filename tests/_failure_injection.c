@@ -106,7 +106,6 @@ unlinkat(int dirfd, const char *pathname, int flags)
 
 int _fi_mlock_called = 0;
 int _fi_mlock_fail_at = 0;
-int _fi_mlock_fake_success = 0;
 typedef int (func_mlock)(const void *, size_t);
 func_mlock mlock;
 
@@ -119,24 +118,16 @@ fake_mlock(const void *address, size_t length)
 	return -1;
 }
 
-void
-_fi_mlock_reset(void)
-{
-	_fi_mlock_called = 0;
-	_fi_mlock_fail_at = 0;
-	_fi_mlock_fake_success = 0;
-}
-
 int
 mlock(const void *address, size_t length)
 {
 	static func_mlock *real_mlock;
 
 	_fi_mlock_called++;
-	if (_fi_mlock_called == _fi_mlock_fail_at) {
-		return fake_mlock(address, length);
-	}
-	if (_fi_mlock_fake_success) {
+	if (_fi_mlock_fail_at) {
+		if (_fi_mlock_called == _fi_mlock_fail_at) {
+			return fake_mlock(address, length);
+		}
 		return 0;
 	}
 	if (!real_mlock) {
