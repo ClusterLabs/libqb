@@ -716,8 +716,9 @@ handle_new_connection(struct qb_ipcs_service *s,
 		res = -errno;
 		goto send_response;
 	}
-	/* chown may fail if not root, but log it */
-	if (chown(c->description, c->auth.uid, c->auth.gid) != 0) {
+	/* chown may fail if not root */
+	if (chown(c->description, c->auth.uid, c->auth.gid) < 0
+	    && errno != EPERM) {
 		qb_util_perror(LOG_WARNING, "failed to chown directory (%s)",
 			       c->description);
 	}
