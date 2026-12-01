@@ -74,9 +74,11 @@ static int CALCULATED_DGRAM_MAX_MSG_SIZE = 0;
 static int enforce_server_buffer;
 static qb_ipcc_connection_t *conn;
 static enum qb_ipc_type ipc_type;
+static uint32_t server_create_flags;
 static enum qb_loop_priority global_loop_prio = QB_LOOP_MED;
 static bool global_use_glib;
 static int global_pipefd[2];
+static int connection_created_observer_fd = -1;
 
 enum my_msg_ids {
 	IPC_MSG_REQ_TX_RX,
@@ -686,7 +688,13 @@ s1_connection_accept(qb_ipcs_connection_t *c, uid_t uid, gid_t gid)
 static void
 s1_connection_created(qb_ipcs_connection_t *c)
 {
+	char observed = 1;
 	uint32_t max = MAX_MSG_SIZE;
+
+	if (connection_created_observer_fd >= 0) {
+		(void)write(connection_created_observer_fd, &observed,
+			    sizeof(observed));
+	}
 	if (multiple_connections) {
 		return;
 	}
@@ -762,7 +770,12 @@ NEW_PROCESS_RUNNER(run_ipc_server, ready_signaller, signaller_data, data)
 	                   NULL, exit_handler, &handle);
 
 
-	s1 = qb_ipcs_create(ipc_name, 4, ipc_type, &sh);
+	if (server_create_flags == 0) {
+		s1 = qb_ipcs_create(ipc_name, 4, ipc_type, &sh);
+	} else {
+		s1 = qb_ipcs_create_2(ipc_name, 4, ipc_type, &sh,
+				     server_create_flags);
+	}
 	ck_assert(s1 != 0);
 
 	if (global_loop_prio != QB_LOOP_MED) {
@@ -945,6 +958,107 @@ verify_graceful_stop(pid_t pid)
 
 	return 0;
 }
+
+START_TEST(test_ipcs_create_2_rejects_invalid_options)
+{
+	const struct {
+		enum qb_ipc_type type;
+		uint32_t flags;
+		int error;
+	} cases[] = {
+		{ QB_IPC_SHM, (1U << 31), EINVAL },
+		{ QB_IPC_SOCKET, QB_IPCS_REQUIRE_LOCKED_MAPPINGS, ENOTSUP },
+#ifndef HAVE_MLOCK
+		{ QB_IPC_SHM, QB_IPCS_REQUIRE_LOCKED_MAPPINGS, ENOTSUP },
+#endif
+#if defined(DISABLE_IPC_SHM) || !defined(HAVE_MLOCK)
+		{ QB_IPC_NATIVE, QB_IPCS_REQUIRE_LOCKED_MAPPINGS, ENOTSUP },
+#endif
+	};
+	struct qb_ipcs_service_handlers handlers = { 0, };
+	qb_ipcs_service_t *service;
+	int create_errno;
+	size_t i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		service = qb_ipcs_create_2(__func__, 1, cases[i].type,
+					   &handlers, cases[i].flags);
+		create_errno = errno;
+		ck_assert(service == NULL);
+		ck_assert_int_eq(create_errno, cases[i].error);
+	}
+}
+END_TEST
+
+#if defined(HAVE_FAILURE_INJECTION) && defined(HAVE_MLOCK)
+
+static void
+test_required_server_mlocks(enum qb_ipc_type type)
+{
+	int fail_at;
+	pid_t pid;
+	char observed;
+	int connect_errno;
+	int observer_pipe[2];
+	ssize_t observations;
+	bool connected;
+
+	ipc_type = type;
+	set_ipc_name(__func__);
+	for (fail_at = 6; fail_at <= 7; fail_at++) {
+		ck_assert_int_eq(pipe(observer_pipe), 0);
+		connection_created_observer_fd = observer_pipe[1];
+		server_create_flags = QB_IPCS_REQUIRE_LOCKED_MAPPINGS;
+		_fi_mlock_called = 0;
+		_fi_mlock_fail_at = fail_at;
+		pid = run_function_in_new_process("server", run_ipc_server, NULL);
+		ck_assert_int_ne(pid, -1);
+
+		/* The server has its own copy of the failure-injection state. */
+		server_create_flags = 0;
+		_fi_mlock_fail_at = 1;
+		ck_assert_int_eq(close(connection_created_observer_fd), 0);
+		connection_created_observer_fd = -1;
+		conn = qb_ipcc_connect(ipc_name, MAX_MSG_SIZE);
+		connect_errno = errno;
+		connected = (conn != NULL);
+		if (connected) {
+			request_server_exit();
+			qb_ipcc_disconnect(conn);
+		}
+		verify_graceful_stop(pid);
+		_fi_mlock_fail_at = 0;
+		observations = read(observer_pipe[0], &observed, sizeof(observed));
+		ck_assert_int_eq(close(observer_pipe[0]), 0);
+
+		if (fail_at == 6) {
+			ck_assert(!connected);
+			ck_assert_int_eq(connect_errno, EPERM);
+			ck_assert_int_eq(observations, 0);
+		} else {
+			ck_assert(connected);
+			ck_assert_int_eq(observations, 1);
+		}
+		ck_assert_int_eq(_fi_mlock_called, 0);
+		conn = NULL;
+	}
+}
+
+START_TEST(test_ipc_shm_required_server_has_six_mlocks)
+{
+	test_required_server_mlocks(QB_IPC_SHM);
+}
+END_TEST
+
+#ifndef DISABLE_IPC_SHM
+START_TEST(test_ipc_native_required_server_has_six_mlocks)
+{
+	test_required_server_mlocks(QB_IPC_NATIVE);
+}
+END_TEST
+#endif
+
+#endif /* HAVE_FAILURE_INJECTION && HAVE_MLOCK */
 
 struct my_req {
 	struct qb_ipc_request_header hdr;
@@ -2383,6 +2497,12 @@ make_shm_suite(void)
 #ifdef HAVE_FAILURE_INJECTION
 	add_tcase(s, tc, test_ipcc_truncate_when_unlink_fails_shm, 8);
 #endif
+#if defined(HAVE_FAILURE_INJECTION) && defined(HAVE_MLOCK)
+	add_tcase(s, tc, test_ipc_shm_required_server_has_six_mlocks, 8);
+#ifndef DISABLE_IPC_SHM
+	add_tcase(s, tc, test_ipc_native_required_server_has_six_mlocks, 8);
+#endif
+#endif
 
 	return s;
 }
@@ -2418,6 +2538,7 @@ make_soc_suite(void)
 #if HAVE_GLIB
 	add_tcase(s, tc, test_ipc_us_glib_prio_dlock, 15);
 #endif
+	add_tcase(s, tc, test_ipcs_create_2_rejects_invalid_options, 8);
 
 	return s;
 }
