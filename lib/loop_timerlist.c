@@ -44,6 +44,7 @@ struct qb_timer_source {
 	struct timerlist timerlist;
 	qb_array_t *timers;
 	size_t timer_entry_count;
+	int32_t expired_timers;
 	pthread_mutex_t lock;
 };
 
@@ -58,28 +59,28 @@ timer_dispatch(struct qb_loop_item *item, enum qb_loop_priority p)
 	timer->state = QB_POLL_ENTRY_EMPTY;
 }
 
-static int32_t expired_timers;
 static void
 make_job_from_tmo(void *data)
 {
 	struct qb_loop_timer *t = (struct qb_loop_timer *)data;
-	struct qb_loop *l = t->item.source->l;
+	struct qb_timer_source *ts = (struct qb_timer_source *)t->item.source;
+	struct qb_loop *l = ts->s.l;
 
 	assert(t->state == QB_POLL_ENTRY_ACTIVE);
 	qb_loop_level_item_add(&l->level[t->p], &t->item);
 	t->state = QB_POLL_ENTRY_JOBLIST;
-	expired_timers++;
+	ts->expired_timers++;
 }
 
 static int32_t
 expire_the_timers(struct qb_loop_source *s, int32_t ms_timeout)
 {
 	struct qb_timer_source *ts = (struct qb_timer_source *)s;
-	expired_timers = 0;
+	ts->expired_timers = 0;
 	if (timerlist_expire(&ts->timerlist) != 0) {
 		qb_util_log(LOG_ERR, "timerlist_expire failed");
 	}
-	return expired_timers;
+	return ts->expired_timers;
 }
 
 int32_t
@@ -107,6 +108,7 @@ qb_loop_timer_create(struct qb_loop *l)
 	timerlist_init(&my_src->timerlist);
 	my_src->timers = qb_array_create_2(16, sizeof(struct qb_loop_timer), 16);
 	my_src->timer_entry_count = 0;
+	my_src->expired_timers = 0;
 	pthread_mutex_init(&my_src->lock, NULL);
 
 	return (struct qb_loop_source *)my_src;

@@ -486,6 +486,65 @@ START_TEST(test_loop_timer_threads)
 }
 END_TEST
 
+#define TWO_LOOPS_TICKS 1000
+
+struct loop_ticker {
+	qb_loop_t *l;
+	int32_t ticks;
+};
+
+static void ticker_tmo(void *data)
+{
+	struct loop_ticker *t = (struct loop_ticker *)data;
+	int32_t res;
+
+	if (++t->ticks == TWO_LOOPS_TICKS) {
+		qb_loop_stop(t->l);
+		return;
+	}
+	res = qb_loop_timer_add(t->l, QB_LOOP_LOW, 1*QB_TIME_NS_IN_MSEC, t, ticker_tmo, NULL);
+	ck_assert_int_eq(res, 0);
+}
+
+static void *ticker_thread(void *arg)
+{
+	struct loop_ticker *t = (struct loop_ticker *)arg;
+
+	ticker_tmo(t);
+	qb_loop_run(t->l);
+	return NULL;
+}
+
+/* Two independent loops, each used only by its own thread. If one loop
+   loses a timer expiration because of the other, it sleeps forever and
+   this test times out. */
+START_TEST(test_loop_timer_two_loops)
+{
+	struct loop_ticker t[2];
+	pthread_t thread[2];
+	int32_t res;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		t[i].ticks = 0;
+		t[i].l = qb_loop_create();
+		ck_assert(t[i].l != NULL);
+	}
+	for (i = 0; i < 2; i++) {
+		res = pthread_create(&thread[i], NULL, ticker_thread, &t[i]);
+		ck_assert_int_eq(res, 0);
+	}
+	for (i = 0; i < 2; i++) {
+		res = pthread_join(thread[i], NULL);
+		ck_assert_int_eq(res, 0);
+		ck_assert_int_eq(t[i].ticks, TWO_LOOPS_TICKS);
+	}
+	for (i = 0; i < 2; i++) {
+		qb_loop_destroy(t[i].l);
+	}
+}
+END_TEST
+
 
 
 
@@ -793,6 +852,7 @@ loop_timer_suite(void)
 	add_tcase(s, tc, test_loop_timer_precision, 30);
 	add_tcase(s, tc, test_loop_timer_expire_leak, 30);
 	add_tcase(s, tc, test_loop_timer_threads, 30);
+	add_tcase(s, tc, test_loop_timer_two_loops, 30);
 
 	return s;
 }
